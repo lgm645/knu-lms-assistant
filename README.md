@@ -4,7 +4,7 @@
 
 ## 설치와 첫 실행
 
-1. GitHub 초대를 수락하고 [Releases](https://github.com/lgm645/knu-lms-assistant/releases/latest)에서 **KNU-LMS-Assistant-v0.2.5-Windows-x64.zip**을 받습니다.
+1. GitHub 초대를 수락하고 [Releases](https://github.com/lgm645/knu-lms-assistant/releases/latest)에서 **KNU-LMS-Assistant-v0.2.6-Windows-x64.zip**을 받습니다.
 2. ZIP을 전부 풀고 **KNU 강의 도우미.exe**를 실행합니다. 같은 폴더의 `_internal`은 실행에 필요합니다.
 3. **Chrome 열기 / 통합 로그인**을 누르고 본인 학교 계정으로 로그인합니다. 앱에서 **로그인 확인 · 과목 불러오기**를 누른 뒤 자신의 과목을 선택합니다.
 4. **자동 시청 시작**을 누르면 미완료 강의를 1배속으로 시청하고 LMS 표시를 확인한 뒤 다음 차시로 이동합니다. 재생은 무음으로 시작하며 Chrome 플레이어에서 소리를 켤 수 있습니다.
@@ -32,7 +32,7 @@ Windows x64와 Google Chrome이 필요합니다. 자동 시청만 쓸 때는 FFm
 
 앱을 닫고 새 릴리스 ZIP을 새 폴더에 풉니다. 새 폴더의 EXE와 `_internal`을 함께 사용하면 됩니다. 과목 설정, 전용 Chrome 세션, 완료·제외 이력은 같은 Windows 계정의 앱 데이터에 저장됩니다. Whisper 환경과 학습자료는 각자 지정한 폴더에 있습니다.
 
-v0.2.5에서는 재생 후 출석 확인이나 목록 이동 버튼을 놓치더라도, 이미 읽은 같은 과목 강의 목록의 주소를 사용해 다음 차시를 엽니다. 출석은 실제 LMS 표시가 확인된 차시에만 인정합니다.
+v0.2.6에서는 다운로드 준비 중 3초 이하의 로딩 영상을 걸러내고 본영상이 선택될 때까지 기다립니다. 예전에 로딩 영상이 저장되어 보류된 차시는 학습자료 만들기를 다시 실행하면 해당 파일을 작업 폴더에 보존한 뒤 다시 받습니다.
 
 ## 저장소 구조
 

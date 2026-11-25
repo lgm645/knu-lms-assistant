@@ -9,7 +9,8 @@ from knu_lms_assistant.events import Command, CommandName, EventKind
 from knu_lms_assistant.models import Lesson
 from knu_lms_assistant.paths import build_lesson_path
 from knu_lms_assistant.study_pipeline import StudyPipeline
-from knu_lms_assistant.study_store import StudyError, deletion_consent, output_directory
+from knu_lms_assistant.study_store import (StudyError, StudyItem, StudyMediaMismatchError,
+                                         StudyStore, deletion_consent, output_directory, snapshot)
 from knu_lms_assistant.controller import AutomationController
 from knu_lms_assistant.errors import MediaObservationError
 from test_controller_playback_failure import _controller_without_worker
@@ -86,6 +87,35 @@ def test_remembered_existing_does_not_become_new_when_file_removed(flow):
     flow.controller._study_course(flow.navigator, flow.browser, flow.payload)
     flow.controller._study_download_one.assert_called_once()
     assert flow.engine.calls == 1
+
+
+def test_owned_loading_clip_is_preserved_and_replaced_by_lecture(flow, monkeypatch):
+    item = StudyItem.from_lesson(flow.new, build_lesson_path(flow.base, flow.new))
+    source = flow.root / "_작업중" / item.key[:20] / item.source.name
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"old loading clip")
+    store = StudyStore(flow.config.app_dir / "study_library.sqlite3")
+    try:
+        row = store.register(item, flow.root)
+        row.update(source_owned=True, acquired_source=snapshot(source, flow.controller._stop))
+        store.put(row)
+    finally:
+        store.close()
+    original_probe = flow.media.probe
+
+    def probe(path, *, lecture=False):
+        if path.read_bytes() == b"old loading clip":
+            assert lecture
+            raise StudyMediaMismatchError("저장된 MP4는 3초 이하의 영상입니다.")
+        return original_probe(path, lecture=lecture)
+
+    monkeypatch.setattr(flow.media, "probe", probe)
+    flow.controller._study_course(flow.navigator, flow.browser, flow.payload)
+    flow.controller._study_download_one.assert_called_once()
+    assert source.with_name(source.name + ".rejected").read_bytes() == b"old loading clip"
+    assert not source.exists()  # Only the verified new synthetic lecture was removed.
+    assert (flow.root / "전사본" / "09주차.md").exists()
+    assert flow.old_path.exists()
 
 
 def test_retired_original_is_skipped_even_if_lms_id_changes(flow):

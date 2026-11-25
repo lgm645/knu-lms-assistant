@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 from urllib.parse import unquote, urlsplit
 
+LOADING_CLIP_MAX_SECONDS = 3.0
+
 
 def is_mp4_url(url: str) -> bool:
     """Recognize an MP4 path without rewriting the actual request URL."""
@@ -15,9 +17,8 @@ def is_mp4_url(url: str) -> bool:
 
 def is_main_duration(duration: float, expected: float | None = None) -> bool:
     # A filename, even ssmovie.mp4, is not evidence against a short loader.
-    # Missing LMS duration still requires loaded media longer than two seconds.
     try:
-        if not math.isfinite(duration) or duration <= 2.0:
+        if not math.isfinite(duration) or duration <= LOADING_CLIP_MAX_SECONDS:
             return False
         if expected is None:
             return True

@@ -122,12 +122,12 @@ def test_other_and_encoded_mp4_names_keep_exact_observed_url(observation, url):
     assert "media.test" not in text
 
 
-@pytest.mark.parametrize("name", ["loading.mp4", "ssmovie.mp4"])
+@pytest.mark.parametrize("name,duration", [("loading.mp4", 0.8), ("ssmovie.mp4", 2.969633)])
 @pytest.mark.parametrize("expected", [None, 90.0, 0.8])
-def test_short_loading_video_is_never_downloaded_by_name(observation, name, expected):
+def test_short_loading_video_is_never_downloaded_by_name(observation, name, duration, expected):
     with pytest.raises(DownloadIncompleteError):
         observe_selected(observation, "https://media.test/" + name,
-                         duration=0.8, expected=expected)
+                         duration=duration, expected=expected)
     assert not observation[0].context.listeners
 
 
@@ -138,6 +138,7 @@ def test_short_loading_video_is_never_downloaded_by_name(observation, name, expe
     (-90.0, 4, 90.0),
     (0.0, 4, 90.0),
     (2.0, 4, None),
+    (3.0, 4, None),
     (20.0, 4, 90.0),
     (90.0, 4, 0.0),
     (90.0, 4, -1.0),
@@ -156,6 +157,27 @@ def test_unloaded_invalid_or_wrong_length_source_is_rejected(
 def test_unknown_lms_length_still_accepts_a_loaded_long_main(observation):
     observed, _request = observe_selected(observation, expected=None)
     assert observed.url == MAIN_URL
+
+
+def test_waits_for_lecture_after_three_second_loader_without_lms_length(observation):
+    page, downloader, _logs = observation
+    frame = page.frames[0]
+    loader = Request(frame, "https://media.test/loader/ssmovie.mp4")
+    lecture = Request(frame, MAIN_URL)
+
+    def trigger():
+        frame.media = [media(loader.url, duration=2.969633)]
+        page.context.emit(loader)
+        page.context.emit(lecture)
+
+    def select_lecture_later():
+        if page.clock.now >= 0.4:
+            frame.media = [media(lecture.url)]
+        return False
+
+    observed = downloader.observe(page, trigger, None, 1.0, on_wait=select_lecture_later)
+    assert observed.url == MAIN_URL
+    assert loader.header_reads == 0
 
 
 def test_configured_future_source_without_selected_current_source_is_rejected(observation):

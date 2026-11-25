@@ -6,8 +6,8 @@ from pathlib import Path
 from .study_engine import WhisperWorker
 from .study_media import MediaTools, delete_verified_source, protect_outputs
 from .study_store import (StudyEnvironmentError, StudyError, StudyItem, StudyStore,
-                          align_whisper_tail, check_stop, file_hash, regular_path,
-                          snapshot, validate_segments)
+                          StudyMediaMismatchError, align_whisper_tail, check_stop,
+                          file_hash, regular_path, snapshot, validate_segments)
 
 
 class StudyPipeline:
@@ -44,16 +44,42 @@ class StudyPipeline:
         for item in items:
             self.store.register(item, self.root)
 
-    def claim_download(self, item: StudyItem, expected_duration=None) -> None:
+    def claim_download(self, item: StudyItem, expected_duration: float | None = None) -> None:
         """Only controller-acquired files inside this job's staging are owned."""
-        regular_path(item.source, self.root / "_작업중")
+        source = regular_path(item.source, self.root / "_작업중")
         row = self.store.register(item, self.root)
-        if expected_duration is not None:
-            info = self.media.probe(item.source)
-            if abs(info["duration"] - float(expected_duration)) > 1.0:
-                raise StudyError("작업중 MP4 길이가 LMS 강의와 다릅니다. 파일은 보존합니다.")
-        row.update(source_owned=True, acquired_source=snapshot(item.source, self.stop))
+        info = self.media.probe(source, lecture=True)
+        if expected_duration is not None and abs(info["duration"] - float(expected_duration)) > 1.0:
+            raise StudyMediaMismatchError("작업 중 MP4의 음성 길이가 LMS 강의와 다릅니다.")
+        row.update(source_owned=True, acquired_source=snapshot(source, self.stop))
         self.store.put(row)
+
+    def recover_staged_download(self, item: StudyItem, expected_duration: float | None) -> bool:
+        """Reuse an incomplete acquisition or set aside a proven wrong clip."""
+        source = regular_path(item.source, self.root / "_작업중")
+        row = self.store.register(item, self.root)
+        if row.get("audio"):
+            return True  # Existing processed sources retain their normal checks.
+        proof = row.get("acquired_source")
+        if proof and snapshot(source, self.stop) != proof:
+            raise StudyError("다운로드 후 원본이 변경되었습니다. 파일을 보존합니다.")
+        try:
+            self.claim_download(item, expected_duration)
+        except StudyMediaMismatchError as exc:
+            if proof and snapshot(source, self.stop) != proof:
+                raise StudyError("확인 중 원본이 변경되었습니다. 파일을 보존합니다.") from exc
+            backup = source.with_name(source.name + ".rejected")
+            suffix = 1
+            while backup.exists() or backup.is_symlink():
+                backup = source.with_name(f"{source.name}.rejected-{suffix}")
+                suffix += 1
+            row.pop("source_owned", None)
+            row.pop("acquired_source", None)
+            self.store.put(row)
+            source.rename(backup)
+            self.log(f"{item.number}: {exc} 해당 파일을 작업 폴더에 따로 보존하고 본영상을 다시 받습니다.")
+            return False
+        return True
 
     def _audio_valid(self, row) -> bool:
         if not row or not row.get("audio") or row.get("stale"):

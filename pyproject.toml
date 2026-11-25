@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "knu-lms-assistant"
-version = "0.2.5"
+version = "0.2.6"
 description = "경북대학교 LMS 실제 시청 보조 및 허용된 강의 영상 저장 도구"
 readme = "README.md"
 requires-python = ">=3.11"

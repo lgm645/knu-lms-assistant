@@ -14,8 +14,9 @@ import tempfile
 import time
 from contextlib import contextmanager
 
-from .study_store import (StudyEnvironmentError, StudyError, check_stop, file_hash,
-                          regular_path)
+from .media_selection import LOADING_CLIP_MAX_SECONDS
+from .study_store import (StudyEnvironmentError, StudyError, StudyMediaMismatchError,
+                          check_stop, file_hash, regular_path)
 
 
 def hidden_process_options() -> dict:
@@ -60,13 +61,28 @@ class MediaTools:
                         process.kill()
                         process.wait(timeout=5)
 
-    def probe(self, path: Path) -> dict:
+    def probe(self, path: Path, *, lecture: bool = False) -> dict:
         raw = self.run(self.ffprobe, ["-v", "error", "-show_entries",
-            "format=duration,start_time:stream=index,codec_type,codec_name,sample_rate,channels,duration,start_time",
+            "format=duration,start_time:stream=index,codec_type,codec_name,sample_rate,channels,duration,start_time"
+            ":stream_disposition=attached_pic",
             "-of", "json", str(path)])
         try:
             result = json.loads(raw)
+            if lecture:
+                videos = [entry for entry in result["streams"] if entry.get("codec_type") == "video"
+                          and not entry.get("disposition", {}).get("attached_pic")]
+                if not videos:
+                    raise StudyMediaMismatchError("저장된 MP4에 영상 트랙이 없습니다.")
+                fallback = result.get("format", {}).get("duration", "nan")
+                lengths = [float(entry["duration"] if entry.get("duration") not in {None, "N/A"}
+                                 else fallback) for entry in videos]
+                if not all(math.isfinite(length) and length > 0 for length in lengths):
+                    raise ValueError("video duration")
+                if max(lengths) <= LOADING_CLIP_MAX_SECONDS:
+                    raise StudyMediaMismatchError("저장된 MP4는 3초 이하의 영상입니다.")
             audios = [entry for entry in result["streams"] if entry.get("codec_type") == "audio"]
+            if lecture and not audios:
+                raise StudyMediaMismatchError("저장된 MP4에 음성 트랙이 없습니다.")
             if len(audios) != 1 or audios[0]["codec_name"] != "aac":
                 raise ValueError("unsupported/multiple audio tracks")
             audio = audios[0]

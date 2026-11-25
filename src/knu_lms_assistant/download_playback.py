@@ -18,6 +18,7 @@ class DownloadPlaybackPreparation:
     """
 
     SETTLE_SECONDS = 2.0
+    INITIAL_RETRY_SECONDS = 8.0
     MAX_ATTEMPTS = 2
 
     def __init__(
@@ -36,10 +37,13 @@ class DownloadPlaybackPreparation:
         self._attempted_prompt = 0
         self._attempts = 0
         self._next_attempt_at = 0.0
+        self._initial_retry_at = 0.0
         self._starting = False
         self._last_status = "waiting"
         self._launch_attempted = False
         self._initial_input = False
+        self._initial_retried = False
+        self._loader_seen = False
         self._loader_reported = False
 
     def __enter__(self) -> DownloadPlaybackPreparation:
@@ -59,8 +63,9 @@ class DownloadPlaybackPreparation:
         if self.prompts.handled_prompt_count > self._prompt_baseline:
             self.handle_pending()
             return
-        self._initial_controls.extend(self.player.download_launch_controls())
-        self._baseline_known = True
+        if not self._baseline_known:
+            self._initial_controls.extend(self.player.download_launch_controls())
+            self._baseline_known = True
         self._starting = True
         try:
             # timeout_seconds belongs to the observer's total budget. A
@@ -68,8 +73,7 @@ class DownloadPlaybackPreparation:
             # behind a 120-second playback wait.
             self._launch_attempted = True
             self._last_status = self.player.launch_download()
-            self._initial_input = self._last_status in {"clicked", "loader_playing", "loader_ended", "main_ready"}
-            self._next_attempt_at = time.monotonic() + self.SETTLE_SECONDS
+            self._record_launch()
         finally:
             self._starting = False
 
@@ -102,6 +106,8 @@ class DownloadPlaybackPreparation:
             allow_click=allowed,
         )
         self._last_status = status
+        if status in {"loader_playing", "loader_ended", "main_ready"}:
+            self._loader_seen = True
         if status == "loader_playing" and not self._loader_reported:
             self._loader_reported = True
             self.log("초기 로딩 영상을 무음으로 재생했습니다. 본영상 전환을 기다립니다.")
@@ -109,11 +115,18 @@ class DownloadPlaybackPreparation:
                 and self._launch_attempted and not self._initial_input
                 and now >= self._next_attempt_at and self._attempts < self.MAX_ATTEMPTS):
             # A lazy player may create its video only after its launch button.
-            # Retry initial discovery until the first real input, never after.
+            # Retry discovery until an input or a running player is observed.
             self._last_status = self.player.launch_download()
-            self._initial_input = self._last_status in {"clicked", "loader_playing", "loader_ended", "main_ready"}
-            self._next_attempt_at = time.monotonic() + self.SETTLE_SECONDS
+            self._record_launch()
             return self._last_status == "clicked"
+        if (status in {"no_video", "paused"} and count == 0 and self._initial_input
+                and not self._loader_seen and not self._initial_retried
+                and now >= self._initial_retry_at):
+            self._initial_retried = True
+            self._last_status = self.player.launch_download(retry_unstarted=True)
+            if self._last_status == "clicked":
+                self.log("첫 입력 후 영상이 시작되지 않아 재생 버튼을 한 번 더 눌렀습니다.")
+                return True
         if status in {"clicked", "blocked"}:
             self._attempted_prompt = count
             self._attempts += 1
@@ -125,6 +138,13 @@ class DownloadPlaybackPreparation:
                 )
                 return True
         return False
+
+    def _record_launch(self) -> None:
+        self._loader_seen = self._last_status in {"loader_playing", "loader_ended", "main_ready"}
+        self._initial_input = self._last_status == "clicked" or self._loader_seen
+        now = time.monotonic()
+        self._next_attempt_at = now + self.SETTLE_SECONDS
+        self._initial_retry_at = now + self.INITIAL_RETRY_SECONDS
 
     def describe(self) -> str:
         # Fixed labels only: no URLs, page HTML, headers, cookies or prompt text.
@@ -139,5 +159,6 @@ class DownloadPlaybackPreparation:
         }
         return (
             "다운로드 준비 진단: " + labels.get(self._last_status, "상태 확인 중")
-            + f" / 처리한 팝업 {self._seen_prompts}개 / 후속 재생 시도 {self._attempts}회."
+            + f" / 처리한 팝업 {self._seen_prompts}개 / 후속 재생 시도 {self._attempts}회"
+            + (" / 최초 재생 재확인 1회." if self._initial_retried else ".")
         )

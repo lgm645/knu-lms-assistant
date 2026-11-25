@@ -27,6 +27,10 @@ class StudyEnvironmentError(StudyError):
     """Stop acquiring more videos when the shared processing environment fails."""
 
 
+class StudyMediaMismatchError(StudyError):
+    """A valid probe identified a staged file that is not the expected lecture."""
+
+
 def digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                      separators=(",", ":")).encode("utf-8")).hexdigest()

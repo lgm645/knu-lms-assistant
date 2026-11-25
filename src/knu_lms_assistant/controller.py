@@ -322,19 +322,15 @@ class AutomationController:
                         self._raise_stopped()
                     current_label = f"[{ordinal}/{len(pairs)}] {item.title}"
                     try:
-                        if not pipeline.can_resume(item) and not item.source.is_file():
-                            if kind != "online":
-                                raise StudyError("원본과 보존 음성을 찾을 수 없습니다.")
-                            status(current_label + " 다운로드 준비 중…")
-                            self._study_download_one(navigator, browser, lesson, item.source, prompts)
-                            pipeline.claim_download(item, expected_duration=lesson.duration_seconds)
-                        elif not pipeline.can_resume(item):
-                            record = pipeline.store.get(item.key)
-                            if not record.get("source_owned"):
-                                # Only our private, registered staging path can
-                                # recover after a crash between download/claim.
-                                pipeline.claim_download(item, expected_duration=(
-                                    lesson.duration_seconds if lesson else None))
+                        if not pipeline.can_resume(item):
+                            if lesson is None:
+                                if not item.source.is_file():
+                                    raise StudyError("원본과 보존 음성을 찾을 수 없습니다.")
+                            elif not (item.source.is_file() and pipeline.recover_staged_download(
+                                    item, lesson.duration_seconds)):
+                                status(current_label + " 다운로드 준비 중…")
+                                self._study_download_one(navigator, browser, lesson, item.source, prompts)
+                                pipeline.claim_download(item, expected_duration=lesson.duration_seconds)
                         result = pipeline.process(item)
                         completed += 1
                         reused += int(result["reused"])
@@ -391,6 +387,7 @@ class AutomationController:
                 navigator.open_lesson(lesson)
         for attempt in range(2):
             player = self._video_player(browser, lesson)
+            prompt_baseline = prompts.handled_prompt_count
             with DownloadPlaybackPreparation(player, prompts, self._log) as preparation:
                 def cleanup():
                     if not prompts.blocked_by_unknown_dialog:
@@ -402,7 +399,7 @@ class AutomationController:
                         lambda: preparation.start(timeout_seconds=self.config.media_ready_timeout_seconds),
                         request_timeout_seconds=self.config.media_ready_timeout_seconds,
                         playback_cleanup=cleanup, on_wait=preparation.handle_pending,
-                        prompt_count=lambda: prompts.handled_prompt_count,
+                        prompt_count=lambda: prompts.handled_prompt_count - prompt_baseline,
                         expected_duration_seconds=lesson.duration_seconds)
                     return
                 except MediaObservationError:

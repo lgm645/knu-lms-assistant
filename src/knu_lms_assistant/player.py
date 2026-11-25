@@ -13,6 +13,7 @@ from .browser_session import BrowserSession
 from .dom_scope import scope_is_visible
 from .errors import OperationStopped, PlaybackStartError, StructureChangedError
 from .media_preferences import ensure_media_preferences
+from .media_selection import LOADING_CLIP_MAX_SECONDS, is_main_duration
 
 
 PLAY_CONTROL_SELECTOR = ", ".join(
@@ -219,26 +220,16 @@ class VideoPlayer:
             or state.duration <= 0
         ):
             return False
-        # Read currentSrc only: a configured src can already refer to the main
-        # lecture while the short loader is still the currently selected media.
-        named_main = False
-        try:
-            named_main = urlsplit(state.current_src).path.rsplit("/", 1)[-1].lower() == "ssmovie.mp4"
-        except ValueError:
-            pass
-        if self.expected_duration_seconds is not None:
-            short_lecture = self.expected_duration_seconds <= 2.0
-            tolerance = max(0.25 if short_lecture else 2.0,
-                            self.expected_duration_seconds * 0.05)
-            # A familiar filename cannot override conflicting LMS metadata:
-            # a one-second resource is not a listed 34-minute lecture.
-            if abs(state.duration - self.expected_duration_seconds) > tolerance:
+        expected = self.expected_duration_seconds
+        if expected is not None and expected <= LOADING_CLIP_MAX_SECONDS:
+            # Only watch mode supports an explicitly listed, very short lecture.
+            # A matching configured src is insufficient while a loader is active.
+            try:
+                return (abs(state.duration - expected) <= 0.25 and
+                        urlsplit(state.current_src).path.rsplit("/", 1)[-1].lower() == "ssmovie.mp4")
+            except ValueError:
                 return False
-            return named_main if short_lecture else state.duration > 2.0
-        # Legacy/unknown-length players still must not treat a one-second
-        # introduction as completion. The controller supplies the LMS length
-        # whenever available, making the normal path stricter than this fallback.
-        return named_main or state.duration > 2.0
+        return is_main_duration(state.duration, expected)
 
     def _check_stop(self, *, pause: bool = True) -> None:
         if self.stop_signal.is_set():
@@ -493,7 +484,7 @@ class VideoPlayer:
                 continue
         return handles
 
-    def launch_download(self) -> str:
+    def launch_download(self, *, retry_unstarted: bool = False) -> str:
         """One initial UI action, then return to request/popup observation.
 
         Downloading needs an observed, selected main request, not a playing
@@ -512,7 +503,9 @@ class VideoPlayer:
                 return "loader_ended"
             if not state.paused:
                 return "loader_playing"
-        if self._click_play_control() or self._click_player_surface():
+            if retry_unstarted and (state.current_time > 0.05 or state.user_paused is True):
+                return "paused"
+        if self._click_play_control() or (not retry_unstarted and self._click_player_surface()):
             return "clicked"
         return "no_control"
 

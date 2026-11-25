@@ -45,6 +45,23 @@ def test_previous_lessons_prompt_count_cannot_skip_new_loader(setup):
     assert '팝업 1개' in prep.describe()
 
 
+@pytest.mark.parametrize("saw_loader", [False, True])
+def test_initial_input_without_playback_is_retried_once(setup, saw_loader):
+    clock, player, _prompts, prep, _logs = setup
+    player.prepare_download_step.side_effect = None
+    prep.start(timeout_seconds=30)
+    player.prepare_download_step.return_value = 'loader_playing' if saw_loader else 'paused'
+    clock.now = 4
+    assert not prep.handle_pending()
+    player.prepare_download_step.return_value = 'paused'
+    clock.now = 9
+    assert prep.handle_pending() is (not saw_loader)
+    clock.now = 30
+    assert not prep.handle_pending()
+    assert player.launch_download.call_count == (1 if saw_loader else 2)
+    if not saw_loader:
+        player.launch_download.assert_called_with(retry_unstarted=True)
+
 def test_entire_popup_stack_must_close_and_settle_before_click(setup):
     clock, player, prompts, prep, logs = setup
     prep.handle_pending()

@@ -43,7 +43,7 @@ class Media:
     def __init__(self):
         self.calls = 0
 
-    def probe(self, path):
+    def probe(self, path, *, lecture=False):
         return {"duration": 60}
 
     def extract(self, source, target, root):
