@@ -46,7 +46,7 @@ def test_actions_enable_only_after_courses_and_disable_on_login_expiry(
     ), patch("knu_lms_assistant.app.messagebox.showinfo"):
         factory.return_value = MagicMock()
         app = KnuLmsAssistantApp(root)
-        assert root.title() == "KNU 강의 도우미 v0.2.4"
+        assert root.title() == "KNU 강의 도우미 v0.2.5"
         assert not hasattr(app, 'download_button')
         assert app.study_button.cget('text') == '학습자료 만들기'
         assert str(app.watch_button.cget("state")) == "disabled"

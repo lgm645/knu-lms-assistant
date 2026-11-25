@@ -30,6 +30,7 @@ SPACE_RE = re.compile(r"\s+")
 LESSON_NUMBER_RE = re.compile(
     r"(?<!\d)(\d{1,2})\s*[-–—−]\s*(\d{1,2}(?!\d)|extra(?![a-z0-9_]))", re.I,
 )
+_NAMED_CONTROLS = "button, a, [role='button'], [role='link'], input[type='button'], input[type='submit']"
 
 
 def _display_number(match: re.Match) -> tuple[int, str]:
@@ -185,6 +186,8 @@ class LmsNavigator:
         self.readiness_timeout_seconds = min(600.0, max(0.1, timeout)) if math.isfinite(timeout) else 120.0
         self.log = log or (lambda _message: None)
         self.on_wait: Callable[[], object] | None = None
+        self._watch_room: tuple[str, str] | None = None
+        self._watch_links: set[str] = set()
 
     def _check_stop(self) -> None:
         if self.stop_signal.is_set():
@@ -309,11 +312,14 @@ class LmsNavigator:
             # destination instead of re-clicking or reloading the lecture.
             pass
 
-    def _wait_named_navigation(self, labels: Iterable[str], description: str) -> None:
+    def _wait_named_navigation(
+        self, labels: Iterable[str], description: str, *, timeout_seconds: float | None = None,
+    ) -> None:
         labels = tuple(labels)
         if not self._wait_ready(
             lambda: self._click_named(labels, timeout_ms=2_000, navigation=True),
             description,
+            timeout_seconds=timeout_seconds,
         ):
             raise StructureChangedError(f"{description} 버튼이 준비되지 않았습니다. Chrome 화면과 네트워크를 확인해 주세요.")
 
@@ -436,55 +442,57 @@ class LmsNavigator:
         self, labels: Iterable[str], timeout_ms: int = 3_000, *, navigation: bool = False,
         on_click: Callable[[bool], None] | None = None,
     ) -> bool:
-        patterns = [
-            re.compile(
-                rf"^\s*{re.escape(label)}\s*(?:[^\w가-힣]\s*){{0,3}}$",
-                re.IGNORECASE,
-            )
-            for label in labels
-        ]
-        for scope in self.scopes():
-            for pattern in patterns:
-                candidates: list[Locator] = [
-                    scope.get_by_role("button", name=pattern),
-                    scope.get_by_role("link", name=pattern),
-                    scope.locator("button, a, [role='button'], [role='link']").filter(
-                        has_text=pattern
-                    ),
-                ]
-                for candidate in candidates:
-                    try:
-                        count = min(candidate.count(), 10)
-                    except Exception:
-                        continue
-                    for index in range(count):
-                        self._check_stop()
-                        item = candidate.nth(index)
-                        click_attempted = False
-                        try:
-                            if not item.is_visible(timeout=200) or not item.is_enabled(timeout=200):
-                                continue
-                            item.scroll_into_view_if_needed(timeout=timeout_ms)
-                            # A visible control can still be covered or moving.
-                            # A failed actionability check sent NO input; poll
-                            # again instead of reporting an ambiguous success.
-                            item.click(trial=True, timeout=timeout_ms)
-                            click_attempted = True
-                            item.click(timeout=timeout_ms, no_wait_after=True)
-                            if on_click is not None:
-                                on_click(True)
-                            return True
-                        except PlaywrightTimeoutError:
-                            # Do not dispatch the same ambiguous action through
-                            # a second role/selector. Navigation callers verify
-                            # the destination; attendance callers poll its badge.
-                            if click_attempted:
-                                if on_click is not None:
-                                    on_click(False)
-                                return True
-                        except Exception:
-                            continue
+        for item in self._visible_named_controls(labels):
+            click_attempted = False
+            try:
+                item.scroll_into_view_if_needed(timeout=timeout_ms)
+                item.click(trial=True, timeout=timeout_ms)
+                click_attempted = True
+                item.click(timeout=timeout_ms, no_wait_after=True)
+            except PlaywrightError:
+                # Once real input was attempted, check the result before
+                # trying another selector or issuing another click.
+                if not click_attempted:
+                    continue
+                if on_click is not None:
+                    on_click(False)
+                return True
+            if on_click is not None:
+                on_click(True)
+            return True
         return False
+
+    def _visible_named_controls(self, labels: Iterable[str]) -> Iterable[Locator]:
+        names = "|".join(r"\s*".join(re.escape(char) for char in label if not char.isspace())
+                         for label in labels)
+        pattern = re.compile(rf"^\s*(?:[^\w가-힣]\s*){{0,3}}(?:{names})(?:\s*[^\w가-힣]){{0,3}}\s*$", re.I)
+        for scope in self.scopes():
+            controls = scope.locator(_NAMED_CONTROLS)
+            matches = scope.get_by_role("button", name=pattern).or_(
+                scope.get_by_role("link", name=pattern)
+            ).or_(controls.filter(has_text=pattern)).or_(controls.and_(scope.get_by_title(pattern)))
+            try:
+                count = min(matches.count(), 20)
+            except PlaywrightError:
+                continue
+            for index in range(count):
+                self._check_stop()
+                item = matches.nth(index)
+                try:
+                    if (item.is_visible(timeout=200) and item.is_enabled(timeout=200)
+                            and item.evaluate(
+                                """node => {
+                                  if (node.closest('[hidden], [aria-hidden="true"]')) return false;
+                                  for (let current = node; current; current = current.parentElement) {
+                                    if (getComputedStyle(current).opacity === '0') return false;
+                                  }
+                                  return true;
+                                }""",
+                                    timeout=500,
+                            )):
+                        yield item
+                except PlaywrightError:
+                    continue
 
     def _find_course_link(self, course_name: str) -> Locator | None:
         wanted = normalize_text(course_name).casefold()
@@ -682,8 +690,12 @@ class LmsNavigator:
         if self.collect_lessons(course_name):
             return self._wait_lesson_list(course_name)
         if self._has_named(("목록으로 이동",)):
-            self.go_to_lesson_list(course_name)
-            return self._wait_lesson_list(course_name)
+            try:
+                self._wait_named_navigation(("목록으로 이동",), "목록으로 이동",
+                                            timeout_seconds=min(8.0, self.readiness_timeout_seconds))
+                return self._wait_lesson_list(course_name)
+            except StructureChangedError:
+                self.log("목록 버튼으로 돌아가지 못해 과목의 강의실 메뉴를 엽니다.")
         return self.open_lecture_room(course_name)
 
     @staticmethod
@@ -841,17 +853,69 @@ class LmsNavigator:
                 "Chrome 화면과 네트워크 연결을 확인한 뒤 다시 시작해 주세요."
             )
 
+    def remember_watch_list(self, course_name: str, lessons: list[Lesson]) -> None:
+        """Record only same-course module URLs from the list we just read."""
+        url = self.page().url
+        room = _lesson_url_identity(url)
+        course = re.match(r"^/courses/\d+(?:/|$)", room[3]) if room else None
+        self._watch_room = None
+        self._watch_links.clear()
+        if not course:
+            return
+        prefix = course.group().rstrip("/")
+        if re.fullmatch(rf"{re.escape(prefix)}/modules/items/\d+", room[3]):
+            return
+        self._watch_room = (course_name, url)
+        for lesson in lessons:
+            target = _lesson_url_identity(lesson.url)
+            if (lesson.course_name == course_name and target and target[:3] == room[:3]
+                    and re.fullmatch(rf"{re.escape(prefix)}/modules/items/\d+", target[3])
+                    and urlsplit(lesson.url).username is None):
+                self._watch_links.add(lesson.url)
+
+    def can_open_watch_link(self, lesson: Lesson) -> bool:
+        return bool(self._watch_room and lesson.course_name == self._watch_room[0]
+                    and lesson.url in self._watch_links)
+
+    def open_watch_link(self, lesson: Lesson) -> None:
+        if not self.can_open_watch_link(lesson):
+            raise StructureChangedError("현재 과목 목록에서 확인한 강의 주소가 없습니다.")
+        self._open_watched_destination(lesson.url)
+        if not self.wait_for_current_lesson(lesson):
+            raise PlaybackStartError(
+                f"목록에서 확인한 '{lesson.title}' 주소를 열었지만 대상 화면을 확인하지 못했습니다."
+            )
+
+    def _open_watched_destination(self, url: str) -> None:
+        if self.on_wait is not None and not self._wait_ready(lambda: True, "플레이어 안내 닫힘"):
+            raise PlaybackStartError("플레이어 안내가 닫히지 않아 화면 이동을 중지합니다.")
+        self.require_logged_in()
+        if _lesson_url_identity(self.page().url) == _lesson_url_identity(url):
+            return
+        try:
+            self.page().goto(url, wait_until="commit", timeout=5_000)
+        except PlaywrightTimeoutError:
+            pass  # Destination evidence is required even when the request is slow.
+
     def go_to_lesson_list(self, course_name: str) -> None:
         course_name = self._require_course_name(course_name)
         if self.collect_lessons(course_name):
             self._wait_lesson_list(course_name)
             return
-        # A missing button while the lesson document is loading is not evidence
-        # that browser history navigation is needed. Wait for the real control.
-        self._wait_named_navigation(("목록으로 이동",), "목록으로 이동")
+        if self._watch_room and course_name == self._watch_room[0]:
+            self._open_watched_destination(self._watch_room[1])
+        else:
+            self._wait_named_navigation(("목록으로 이동",), "목록으로 이동")
         self._wait_lesson_list(course_name)
 
-    def click_attendance_check(self) -> None:
+    def _check_attendance_lesson(self, lesson: Lesson | None) -> None:
+        expected = _lesson_url_identity(lesson.url) if lesson else None
+        if expected is not None and _lesson_url_identity(self.page().url) != expected:
+            raise StructureChangedError("출석 확인 도중 다른 강의나 목록으로 이동했습니다.")
+
+    def click_attendance_check(
+        self, *, timeout_seconds: float | None = None, lesson: Lesson | None = None,
+    ) -> None:
         def report(delivered: bool) -> None:
             self.log(
                 "학습 상태 확인 버튼 클릭을 전달했습니다. LMS 출석 결과를 읽습니다."
@@ -860,10 +924,14 @@ class LmsNavigator:
                 "화면의 출석 결과를 먼저 확인합니다."
             )
 
+        def click() -> bool:
+            self._check_attendance_lesson(lesson)
+            return self._click_named(("학습 상태 확인",), timeout_ms=2_000, on_click=report)
+
         if not self._wait_ready(
-            lambda: self._click_named(("학습 상태 확인", "학습상태확인"),
-                                      timeout_ms=2_000, on_click=report),
+            click,
             "학습 상태 확인",
+            timeout_seconds=timeout_seconds,
         ):
             raise StructureChangedError("영상 아래의 '학습 상태 확인' 버튼을 찾지 못했습니다.")
 
@@ -909,7 +977,7 @@ class LmsNavigator:
             return "서로 다른 상태 표시가 있어 확인 보류"
         return values.pop()
 
-    def wait_for_attendance(self, timeout_seconds: float) -> bool:
+    def wait_for_attendance(self, timeout_seconds: float, *, lesson: Lesson | None = None) -> bool:
         deadline = time.monotonic() + max(0.0, timeout_seconds)
         last_value: str | None = None
         while True:
@@ -921,13 +989,16 @@ class LmsNavigator:
                     self._wait_tick(self.page(), 200)
                     continue
                 self.require_logged_in()
+                self._check_attendance_lesson(lesson)
                 value = self.attendance_reading()
+                confirmed = value == "출석" and (lesson is None or self.current_lesson_matches(lesson))
             except PlaywrightError:
                 value = "화면 갱신 중(다시 확인)"
+                confirmed = False
             if value != last_value:
                 self.log(f"출석 상태 판독: {value}")
                 last_value = value
-            if value == "출석":
+            if confirmed:
                 return True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -941,40 +1012,19 @@ class LmsNavigator:
         return self._has_named(("학습종료", "학습 종료"))
 
     def _has_named(self, labels: Iterable[str]) -> bool:
-        patterns = [
-            re.compile(
-                rf"^\s*{re.escape(label)}\s*(?:[^\w가-힣]\s*){{0,3}}$",
-                re.IGNORECASE,
-            )
-            for label in labels
-        ]
-        for scope in self.scopes():
-            for pattern in patterns:
-                for locator in (
-                    scope.get_by_role("button", name=pattern),
-                    scope.get_by_role("link", name=pattern),
-                    scope.locator("button, a, [role='button'], [role='link']").filter(
-                        has_text=pattern
-                    ),
-                ):
-                    try:
-                        if locator.first.is_visible(timeout=150) and locator.first.is_enabled(
-                            timeout=150
-                        ):
-                            return True
-                    except Exception:
-                        continue
-        return False
+        return next(iter(self._visible_named_controls(labels)), None) is not None
 
-    def click_next(self) -> None:
+    def click_next(self, *, timeout_seconds: float | None = None) -> None:
         # The caller knows the expected next lesson and verifies its page via
         # wait_for_current_lesson. Do not sleep/re-click while it is loading.
-        self._wait_named_navigation(("다음",), "다음 영상")
+        self._wait_named_navigation(("다음",), "다음 영상", timeout_seconds=timeout_seconds)
 
-    def click_finish(self, course_name: str) -> None:
+    def click_finish(self, course_name: str, *, wait_for_list: bool = True) -> None:
         course_name = self._require_course_name(course_name)
-        self._wait_named_navigation(("학습종료", "학습 종료"), "학습 종료")
-        self._wait_lesson_list(course_name)
+        self._wait_named_navigation(("학습 종료",), "학습 종료",
+                                    timeout_seconds=None if wait_for_list else 8.0)
+        if wait_for_list:
+            self._wait_lesson_list(course_name)
 
     def current_lesson_matches(self, lesson: Lesson) -> bool:
         page = self.page()

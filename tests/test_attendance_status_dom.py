@@ -12,6 +12,7 @@ from playwright.sync_api import Page, sync_playwright
 
 from knu_lms_assistant.config import AppConfig
 from knu_lms_assistant.controller import AutomationController
+from knu_lms_assistant.errors import StructureChangedError
 from knu_lms_assistant.lms_navigator import LmsNavigator
 from knu_lms_assistant.models import Lesson
 from knu_lms_assistant.retry_queue import AttendanceRetryPolicy, QueueItem, QueuePass
@@ -188,6 +189,29 @@ def test_status_refresh_click_observes_delayed_dom_transition(attendance_page):
     assert page.evaluate('window.nextClicks') == 0
     assert any('버튼 클릭을 전달' in message for message in messages)
     assert '출석 상태 판독: 출석' in messages
+
+
+def test_visible_controls_are_detected_after_hidden_copies_and_with_title(attendance_page):
+    page, navigator = attendance_page
+    page.set_content(
+        '<button hidden>다음</button><button disabled>다음</button>'
+        '<button id="next">› 다 음</button>'
+        '<button hidden>학습 상태 확인</button>'
+        '<button id="real-check" title="학습 상태 확인" onclick="window.checked=true">↻</button>'
+    )
+    assert navigator.has_next()
+    navigator.click_attendance_check(timeout_seconds=2)
+    assert page.evaluate('window.checked') is True
+
+
+def test_attendance_in_a_different_lesson_cannot_confirm_the_previous_one(attendance_page):
+    page, navigator = attendance_page
+    other_url = page.url.replace('/items/1', '/items/2')
+    expected = Lesson(lesson_id="two", course_name="테스트 과목", title="5-2 다음 강의", url=other_url)
+    page.set_content(_row('<span>출석</span>'))
+    assert navigator.attendance_is_confirmed()
+    with pytest.raises(StructureChangedError, match="다른 강의"):
+        navigator.wait_for_attendance(0, lesson=expected)
 
 
 def test_real_controller_confirms_then_clicks_next_once(attendance_page):

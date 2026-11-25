@@ -16,7 +16,7 @@ COURSE = "신호및시스템 | 006 분반"
 ROOT = "https://fixture.test/courses/12001"
 
 
-def document(url):
+def document(url, *, missing_controls=False):
     path = urlsplit(url).path
     menu = f'<h1><a href="{ROOT}">{COURSE}</a></h1><a href="{ROOT}/room">강의실</a>'
     if path.endswith('/room'):
@@ -31,18 +31,18 @@ def document(url):
     if '/modules/items/' not in path:
         return menu
     number = int(path.rsplit('/', 1)[1])
-    next_link = (f'<a href="{ROOT}/modules/items/{number+1}">다음</a>' if number < 4
+    next_link = (f'<a id="fixture-next" href="{ROOT}/modules/items/{number+1}">다음</a>' if number < 4
                  else f'<a href="{ROOT}/room">학습 종료</a>')
     html = menu + f'''
         <h2>6-{"extra" if number == 4 else number} 신호 및 시스템</h2>
-        <a href="{ROOT}/room">목록으로 이동</a>
+        <a id="fixture-return" href="{ROOT}/room">목록으로 이동</a>
         <video id="media" style="width:640px;height:360px"></video>
         <button id="play" class="vc-front-screen-play-btn">재생</button>
         <div id="progress"><span>학습 진행 상태:</span> <span id="value">0초(0%) 미완료 미결</span>
         <button id="check">학습 상태 확인</button></div>{next_link}
         <iframe hidden srcdoc="&lt;div aria-busy='true'&gt;이전 화면 로딩&lt;/div&gt;"></iframe>
     '''
-    return html + '<script>' + f'const number={number};' + '''
+    return html + '<script>' + f'const number={number}; const missingControls={str(missing_controls).lower()};' + '''
         const media=document.querySelector('#media');
         const play=document.querySelector('#play');
         let main=false;
@@ -75,6 +75,10 @@ def document(url):
         media.addEventListener('ended', () => {
             if (!main) {beginMain(); return;}
             document.querySelector('#value').textContent='3초(100%) 완료 미결';
+            if (missingControls && number === 1 && !localStorage.getItem('endedOnce')) {
+                localStorage.setItem('endedOnce','yes');
+                for (const id of ['check', 'fixture-return', 'fixture-next']) document.getElementById(id).remove();
+            }
             if (number === 3) {
                 const cover=document.createElement('div');
                 cover.id='slow-refresh-cover';
@@ -103,7 +107,7 @@ def document(url):
 
 
 @pytest.fixture
-def connected_site():
+def connected_site(request):
     with sync_playwright() as playwright:
         chrome=playwright.chromium.launch(channel='chrome', headless=True)
         context=chrome.new_context()
@@ -114,7 +118,8 @@ def connected_site():
             if path == '/loader.wav' or path.startswith('/main'):
                 route.fulfill(content_type='audio/wav', body=loader if path == '/loader.wav' else main)
             else:
-                route.fulfill(content_type='text/html; charset=utf-8', body=document(route.request.url))
+                route.fulfill(content_type='text/html; charset=utf-8',
+                              body=document(route.request.url, missing_controls=getattr(request, 'param', False)))
         context.route('**/*', serve)
         page=context.new_page()
         page.goto(ROOT)
@@ -143,6 +148,19 @@ def test_four_lessons_with_extra_resume_handoff_and_leave_reach_attendance(conne
     assert any('출석 확인 4개, 최종 보류 0개' in line for line in messages)
     assert sum('사이트 이탈 경고' in line for line in messages) == 4
     assert not any('전달 여부가 불확실' in line for line in messages)
+
+
+@pytest.mark.parametrize('connected_site', [True], indirect=True)
+def test_missing_attendance_and_list_controls_do_not_hold_the_following_lessons(connected_site):
+    page, browser, navigator, controller = connected_site
+    controller.config.navigation_timeout_seconds = 5
+    controller._watch_course(navigator, browser, COURSE)
+    events = [event.message for event in controller.events.queue]
+    assert page.evaluate("[1,2,3,4].map(i => localStorage.getItem('attended'+i))") == ['yes'] * 4
+    assert any('6-1' in line and '보류로 기록' in line for line in events)
+    assert any('6-2' in line and '확인해 둔 주소' in line for line in events)
+    assert not any('6-2' in line and '보류' in line for line in events)
+    assert any('출석 확인 4개, 최종 보류 0개' in line for line in events)
 
 
 def test_download_restart_from_ended_lesson_reads_list_not_dashboard(connected_site, monkeypatch, tmp_path):

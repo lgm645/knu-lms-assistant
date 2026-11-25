@@ -22,6 +22,12 @@ class _Navigator:
     def prepare_lesson_list(self, course_name: str) -> list[Lesson]:
         return [self.lesson]
 
+    def remember_watch_list(self, course_name: str, lessons: list[Lesson]) -> None:
+        pass
+
+    def wait_for_attendance(self, timeout_seconds: float, *, lesson: Lesson) -> bool:
+        return False
+
     def open_lesson(self, lesson: Lesson) -> None:
         self.opened += 1
 

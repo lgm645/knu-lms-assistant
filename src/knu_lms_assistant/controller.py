@@ -501,13 +501,27 @@ class AutomationController:
         self,
         navigator: LmsNavigator,
         policy: AttendanceRetryPolicy,
+        lesson: Lesson | None = None,
     ) -> bool:
+        if navigator.wait_for_attendance(0, lesson=lesson):
+            self._log("LMS에 이미 '출석'이 표시되어 다음 이동을 준비합니다.")
+            return True
         for attempt in policy.attempt_numbers():
             self._emit(EventKind.STATUS, "영상 재생 완료 — LMS 출석 상태 확인 중…")
             self._log(f"학습 상태 확인 {attempt}/{policy.max_attempts}")
-            navigator.click_attendance_check()
+            try:
+                navigator.click_attendance_check(
+                    lesson=lesson, timeout_seconds=min(12.0, self.config.navigation_ready_timeout_seconds),
+                )
+            except StructureChangedError:
+                # An LMS update can show attendance while removing the refresh control.
+                if navigator.wait_for_attendance(2, lesson=lesson):
+                    self._log("학습 상태 확인 버튼 없이 갱신된 LMS '출석' 표시를 확인했습니다.")
+                    return True
+                raise
             if navigator.wait_for_attendance(
-                max(policy.delay_seconds, self.config.navigation_ready_timeout_seconds)
+                max(policy.delay_seconds, self.config.navigation_ready_timeout_seconds),
+                lesson=lesson,
             ):
                 self._log("LMS의 '출석' 표시를 확인했습니다. 다음 이동을 준비합니다.")
                 return True
@@ -536,25 +550,30 @@ class AutomationController:
         following: QueueItem | None,
     ) -> bool:
         """Return True when the following lesson is already open via Next."""
+        direct = following is not None and navigator.can_open_watch_link(following.lesson) is True
+        if (navigator.can_open_watch_link(current.lesson) is True
+                and not navigator.current_lesson_matches(current.lesson)):
+            # A late LMS update or manual navigation can replace this page.
+            # Do not click the controls of whatever happened to open.
+            return False
         if (
             following is not None
             and self._adjacent_same_week(current, following)
             and navigator.has_next()
         ):
-            navigator.click_next()
+            short_timeout = min(10.0, self.config.navigation_ready_timeout_seconds) if direct else None
+            navigator.click_next(timeout_seconds=short_timeout)
             if navigator.wait_for_current_lesson(
                 following.lesson,
-                timeout_seconds=self.config.navigation_ready_timeout_seconds,
+                timeout_seconds=short_timeout or self.config.navigation_ready_timeout_seconds,
             ):
                 return True
-            self._log("다음 차시 화면을 확인하지 못해 목록에서 같은 차시를 다시 찾습니다.")
-            try:
-                navigator.go_to_lesson_list(current.lesson.course_name)
-            except StructureChangedError:
-                pass
+            self._log("다음 버튼으로 대상 화면을 확인하지 못했습니다. 다음 차시의 주소를 다시 확인합니다.")
             return False
         if navigator.has_finish():
-            navigator.click_finish(current.lesson.course_name)
+            navigator.click_finish(current.lesson.course_name, wait_for_list=not direct)
+            return False
+        if following is not None:
             return False
         navigator.go_to_lesson_list(current.lesson.course_name)
         return False
@@ -579,7 +598,7 @@ class AutomationController:
         except LmsAssistantError as exc:
             self._log(
                 f"{current.lesson.title}: 목록 복귀 중 {exc} "
-                "다음 차시는 목록을 다시 열어 찾습니다."
+                "다음 차시의 주소를 다시 확인합니다."
             )
         except Exception as exc:
             # Playwright exceptions may contain signed URLs; retain the type
@@ -591,7 +610,7 @@ class AutomationController:
             )
             self._log(
                 f"{current.lesson.title}: 화면 전환 오류가 있어 "
-                "다음 차시는 목록을 다시 열어 찾습니다."
+                "다음 차시의 주소를 다시 확인합니다."
             )
         return False
 
@@ -624,6 +643,7 @@ class AutomationController:
         if not targets:
             self._emit(EventKind.SUMMARY, "현재 접근 가능한 미완료 영상이 없습니다.")
             return
+        navigator.remember_watch_list(course_name, all_lessons)
 
         retry_policy = AttendanceRetryPolicy(
             max_retries=self.config.attendance_retry_count,
@@ -632,6 +652,7 @@ class AutomationController:
         work = LessonRetryQueue(targets)
         current = work.next_item()
         already_open = False
+        starting = True
         completed = 0
         while current is not None:
             self._stop.is_set() and self._raise_stopped()
@@ -646,53 +667,49 @@ class AutomationController:
             attended = False
             try:
                 if not already_open:
-                    fresh, _ = self._fresh_lesson(navigator, course_name, lesson)
-                    if fresh.status.is_complete:
-                        self._log(
-                            f"{fresh.title}: 목록에서 이미 출석 완료를 확인해 건너뜁니다."
-                        )
-                        work.mark_attended("목록에서 완료 확인")
-                        completed += 1
-                        current = work.next_item()
-                        already_open = False
-                        continue
-                    navigator.open_lesson(fresh)
+                    if starting:
+                        navigator.open_lesson(fresh)
+                    elif navigator.can_open_watch_link(lesson) is True:
+                        self._log(f"{lesson.title}: 강의 목록에서 확인해 둔 주소로 엽니다.")
+                        navigator.open_watch_link(lesson)
+                    else:
+                        fresh, _ = self._fresh_lesson(navigator, course_name, lesson)
+                        if fresh.status.is_complete:
+                            self._log(f"{fresh.title}: 목록에서 이미 출석 완료를 확인해 건너뜁니다.")
+                            work.mark_attended("목록에서 완료 확인")
+                            completed += 1
+                            current = work.next_item()
+                            continue
+                        navigator.open_lesson(fresh)
                     opened = True
+                starting = False
 
-                if current.queue_pass is QueuePass.RETRY:
+                attended = navigator.wait_for_attendance(0, lesson=fresh) is True
+                if not attended and current.queue_pass is QueuePass.RETRY:
                     self._log(f"{fresh.title}: 보류 차시를 최종 재시도합니다.")
                     try:
-                        navigator.click_attendance_check()
-                        if navigator.wait_for_attendance(
-                            max(self.config.attendance_retry_delay_seconds,
-                                self.config.navigation_ready_timeout_seconds)
-                        ):
-                            work.mark_attended("재생 전 지연 반영 확인")
-                            completed += 1
-                            following = work.next_item()
-                            already_open = self._safe_leave_or_advance(
-                                navigator,
-                                current,
-                                following,
-                            )
-                            current = following
-                            continue
+                        navigator.click_attendance_check(lesson=fresh, timeout_seconds=5.0)
+                        attended = navigator.wait_for_attendance(
+                            min(8.0, self.config.attendance_retry_delay_seconds), lesson=fresh,
+                        )
                     except StructureChangedError:
-                        pass
+                        # Reconfirm the lesson before starting media after this failed check.
+                        attended = navigator.wait_for_attendance(0, lesson=fresh)
 
-                player = self._video_player(browser, fresh)
-                try:
-                    player.start(replay_if_ended=True, on_wait=prompts.handle_pending)
-                    player.wait_until_ended(on_wait=prompts.handle_pending)
-                except OperationStopped:
-                    if not prompts.blocked_by_unknown_dialog:
-                        player.pause()
-                    raise
-                finally:
-                    release = getattr(player, "release_transition_controls", None)
-                    if callable(release):
-                        release()
-                attended = self._confirm_attendance(navigator, retry_policy)
+                if not attended:
+                    player = self._video_player(browser, fresh)
+                    try:
+                        player.start(replay_if_ended=True, on_wait=prompts.handle_pending)
+                        player.wait_until_ended(on_wait=prompts.handle_pending)
+                    except OperationStopped:
+                        if not prompts.blocked_by_unknown_dialog:
+                            player.pause()
+                        raise
+                    finally:
+                        release = getattr(player, "release_transition_controls", None)
+                        if callable(release):
+                            release()
+                    attended = self._confirm_attendance(navigator, retry_policy, fresh)
             except OperationStopped:
                 raise
             except LoginRequiredError:
@@ -707,6 +724,10 @@ class AutomationController:
                 )
                 raise
             except LmsAssistantError as exc:
+                if not opened:
+                    raise PlaybackStartError(
+                        f"'{fresh.title}' 화면을 열지 못했습니다. 아직 열지 않은 차시는 보류 처리하지 않습니다. {exc}"
+                    ) from exc
                 self._log(f"{fresh.title}: {exc} 보류로 기록합니다.")
                 attended = False
             except Exception as exc:
@@ -717,6 +738,10 @@ class AutomationController:
                     fresh.lesson_id,
                     type(exc).__name__,
                 )
+                if not opened:
+                    raise PlaybackStartError(
+                        f"'{fresh.title}' 화면을 열지 못했습니다. 아직 열지 않은 차시는 보류 처리하지 않습니다."
+                    ) from exc
                 self._log(
                     f"{fresh.title}: 브라우저 처리 오류로 이 차시만 보류합니다."
                 )
