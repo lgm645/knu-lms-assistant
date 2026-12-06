@@ -17,7 +17,7 @@ from .attendance_status import READ_PROGRESS_REGION, attendance_value
 from .dom_scope import scope_is_visible
 from .errors import LoginRequiredError, OperationStopped, PlaybackStartError, StructureChangedError
 from .models import AttendanceStatus, Lesson
-from .lesson_rules import parse_lesson_title
+from .lesson_rules import ParsedLessonTitle, lesson_title_without_number, parse_lesson_title
 from .player import PLAY_CONTROL_SELECTOR
 
 
@@ -31,6 +31,8 @@ LESSON_NUMBER_RE = re.compile(
     r"(?<!\d)(\d{1,2})\s*[-–—−]\s*(\d{1,2}(?!\d)|extra(?![a-z0-9_]))", re.I,
 )
 _NAMED_CONTROLS = "button, a, [role='button'], [role='link'], input[type='button'], input[type='submit']"
+_COURSE_LINKS = ":is(a, [role='link']):not([aria-hidden='true'], [aria-hidden='true'] *, [inert], [inert] *)"
+_COURSE_DRAWER_NAME = re.compile(r"^\s*(?:과목(?:\s*트레이)?|Courses(?:\s+Tray)?)\s*$", re.I)
 
 
 def _display_number(match: re.Match) -> tuple[int, str]:
@@ -503,7 +505,7 @@ class LmsNavigator:
             if len(normalize_text(token)) >= 2
         ]
         for scope in self.scopes():
-            links = scope.locator("a, [role='link']")
+            links = scope.locator(_COURSE_LINKS)
             try:
                 count = min(links.count(), 500)
             except Exception:
@@ -539,7 +541,7 @@ class LmsNavigator:
         for scope in self.scopes(current):
             for candidate in (
                 scope.get_by_role("link", name=re.compile(r"^\s*(?:모든 과목|All Courses)\s*$", re.I)),
-                scope.get_by_role("dialog", name=re.compile(r"과목|Courses", re.I)),
+                scope.get_by_role("dialog", name=_COURSE_DRAWER_NAME),
             ):
                 try:
                     if candidate.first.is_visible(timeout=150):
@@ -567,7 +569,7 @@ class LmsNavigator:
         courses: list[str] = []
         seen: set[str] = set()
         for scope in self.scopes():
-            links = scope.locator("a, [role='link']")
+            links = scope.locator(_COURSE_LINKS)
             try:
                 count = min(links.count(), 500)
             except Exception:
@@ -657,12 +659,18 @@ class LmsNavigator:
         except PlaywrightError:
             pass
         current_url = without_url_secrets(self.page().url).rstrip("/")
+        navigation_target = target
         if destination and (current_url == destination or current_url.startswith(destination + "/")):
-            if self._has_named(("강의실",)):
+            close = self.page().get_by_role("dialog", name=_COURSE_DRAWER_NAME).get_by_role(
+                "button", name=re.compile(r"^\s*(?:닫기|Close)\s*$", re.I)
+            ).first
+            if close.is_visible():
+                navigation_target = close
+            elif self._has_named(("강의실",)):
                 # Already in this course: do not reload its home and then
                 # click an old menu while that redundant navigation is pending.
                 return
-        self._click_navigation_target(target)
+        self._click_navigation_target(navigation_target)
 
         def ready() -> bool:
             current = without_url_secrets(self.page().url).rstrip("/")
@@ -727,6 +735,22 @@ class LmsNavigator:
     def collect_lessons(self, course_name: str) -> list[Lesson]:
         course_name = self._require_course_name(course_name)
         self.require_logged_in()
+        read_control = """
+        element => {
+          const label = element.innerText;
+          const row = element.matches('a.xnmb-module_item-left-title')
+            && element.closest('.xnmb-module_item-wrapper');
+          if (!row || !row.querySelector('.xnmb-module_item-icon.movie')) return { label };
+          const field = selector => row.querySelector(selector)?.innerText?.trim() || '';
+          return {
+            label,
+            rowText: row.innerText,
+            week: field('.xnmb-module_item-meta_data-lesson_periods-week'),
+            sequence: field('.xnmb-module_item-meta_data-lesson_periods-lesson'),
+            duration: field('.xnlal-attendance-list-item-meta_data-lecture_periods > span:last-child')
+          };
+        }
+        """
         found: list[Lesson] = []
         seen: set[tuple[int, str, str]] = set()
         source_index = 0
@@ -742,30 +766,41 @@ class LmsNavigator:
                 try:
                     if not control.is_visible(timeout=75):
                         continue
-                    label = normalize_text(control.inner_text(timeout=250))
+                    entry = control.evaluate(read_control, timeout=250)
                 except Exception:
                     continue
+                label = normalize_text(entry["label"])
+                if not label:
+                    continue
                 parsed = parse_lesson_title(label)
-                if parsed is None or not parsed.title:
+                inferred_number = parsed is None
+                if inferred_number:
+                    week_match = re.fullmatch(r"(\d+)\s*주차", entry.get("week", ""))
+                    sequence_match = re.fullmatch(r"(\d+)\s*차시", entry.get("sequence", ""))
+                    if not (week_match and sequence_match):
+                        continue
+                    parsed = ParsedLessonTitle(int(week_match[1]), int(sequence_match[1]), label)
+                if not parsed.title:
                     continue
                 week, sequence = parsed.week, parsed.sequence
                 title = normalize_text(parsed.title)
                 key = (week, parsed.number, title.casefold())
                 if key in seen:
                     continue
-                seen.add(key)
                 href = ""
                 try:
                     raw_href = control.get_attribute("href", timeout=250) or ""
-                    if raw_href and not raw_href.lower().startswith("javascript:"):
-                        href = urljoin(self.page().url, raw_href)
+                    if raw_href and not raw_href.lower().startswith(("#", "javascript:")):
+                        href = urljoin(scope.url, raw_href)
                 except Exception:
                     pass
-                row_text = self._row_text(control)
+                if inferred_number and _lesson_url_identity(href) is None:
+                    continue
+                seen.add(key)
                 # A lecture title can legitimately contain words such as
                 # "미완료", "출석", or "예정". Remove the clicked title once
                 # before interpreting the remaining row metadata.
-                metadata_text = row_text
+                metadata_text = normalize_text(entry.get("rowText") or self._row_text(control))
                 title_at = metadata_text.casefold().find(label.casefold())
                 if title_at >= 0:
                     metadata_text = normalize_text(
@@ -788,6 +823,9 @@ class LmsNavigator:
                 )
                 stable = f"{parsed.number}|{title}|{without_url_secrets(href)}"
                 lesson_id = hashlib.sha256(stable.encode("utf-8")).hexdigest()[:20]
+                runtime = parse_lesson_duration(metadata_text)
+                if runtime is None and re.fullmatch(r"\d{1,3}:\d{2}(?::\d{2})?", entry.get("duration", "")):
+                    runtime = parse_lesson_duration(f"| {entry['duration']}")
                 found.append(
                     Lesson(
                         lesson_id=lesson_id,
@@ -801,7 +839,7 @@ class LmsNavigator:
                         status=status,
                         available=not unavailable,
                         downloadable=not unavailable,
-                        duration_seconds=parse_lesson_duration(metadata_text),
+                        duration_seconds=runtime,
                     )
                 )
                 source_index += 1
@@ -810,12 +848,18 @@ class LmsNavigator:
     def open_lesson(self, lesson: Lesson) -> None:
         self.require_logged_in()
         pattern = re.compile(re.escape(normalize_text(lesson.title)), re.IGNORECASE)
+        title_without_number = lesson_title_without_number(lesson)
+        raw_title = re.compile(rf"^\s*{re.escape(title_without_number)}\s*$", re.I)
+        destination = _lesson_url_identity(lesson.url)
         clicked = False
         for scope in self.scopes():
-            for locator in (
-                scope.get_by_role("link", name=pattern),
-                scope.get_by_text(pattern),
-            ):
+            targets = [
+                (scope.get_by_role("link", name=pattern), False),
+                (scope.get_by_text(pattern), False),
+            ]
+            if destination is not None and title_without_number != lesson.title:
+                targets.append((scope.get_by_role("link", name=raw_title), True))
+            for locator, verify_href in targets:
                 try:
                     count = min(locator.count(), 5)
                 except Exception:
@@ -824,6 +868,10 @@ class LmsNavigator:
                     candidate = locator.nth(index)
                     try:
                         if candidate.is_visible(timeout=150) and candidate.is_enabled(timeout=150):
+                            if verify_href:
+                                href = candidate.evaluate("element => element.href || ''", timeout=500)
+                                if _lesson_url_identity(href) != destination:
+                                    continue
                             self._click_navigation_target(candidate)
                             clicked = True
                             break

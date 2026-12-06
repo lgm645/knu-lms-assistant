@@ -98,6 +98,81 @@ def test_auto_watch_reaches_player_with_real_navigation_and_models(site):
     assert controller._confirm_attendance.call_count == 2
 
 
+def test_course_selection_uses_visible_tray_link_instead_of_covered_dashboard_link(site):
+    page, browser, navigator = site
+    browser.lms_hosts = {"fixture.test"}
+    course = COURSES["a"]
+    page.route("https://fixture.test/", lambda route: route.fulfill(
+        content_type="text/html; charset=utf-8", body=f"""
+        <button id="global_nav_courses_link" onclick="
+            document.querySelector('dialog').showModal();
+            document.querySelector('main').setAttribute('aria-hidden', 'true');">과목</button>
+        <main><a href="/courses/a">{course}</a></main>
+        <dialog aria-label="과목 트레이">
+            <button onclick="this.parentElement.close()">닫기</button>
+            <a href="/courses/a">{course}</a>
+        </dialog>
+        """))
+    page.reload()
+
+    assert navigator.list_courses() == [course]
+    assert page.get_by_role("dialog").is_visible()
+    assert len(navigator.prepare_lesson_list(course)) == 2
+    assert page.url == "https://fixture.test/courses/a/room"
+    assert not page.get_by_role("dialog").is_visible()
+
+
+def test_auto_watch_reads_only_video_in_week_14_with_an_unnumbered_title(site):
+    page, browser, navigator = site
+    course = COURSES["a"]
+    title = "lecture20_Retrieval Augmented Generation"
+
+    def row(kind, name, path):
+        return f"""<div class="xnmb-module_item-wrapper">
+            <i class="xnmb-module_item-icon {kind}"></i>
+            <a class="xnmb-module_item-left-title link" href="{path}" target="_parent"
+               onclick="sessionStorage.setItem('openedLesson', this.href)">{name}</a>
+            <p class="xnlal-attendance-list-item-meta_data-lecture_periods">
+              <span class="xnlal-attendance-list-item-meta_data-lecture_periods-lock_at">종료 오후 11:59</span><span>44:49</span>
+            </p>
+            <span class="xnmb-module_item-meta_data-lesson_periods-week">14주차</span><span class="xnmb-module_item-meta_data-lesson_periods-lesson">1차시</span>
+            <span>12/1 (화)</span><span>-</span>
+        </div>"""
+
+    weeks = "".join(f"<h3>{week}주차</h3>" for week in range(1, 15))
+    room = weeks + row("assignment", "보강 과제", "/assignment") + row("movie", title, "../lesson/14")
+    responses = {
+        "**/courses/a/room": '<iframe src="/courses/a/module/list"></iframe>',
+        "**/courses/a/module/list": room,
+        "**/courses/a/lesson/14": (
+            f'<h1>{title}</h1><video width="320" height="180"></video>'
+            '<a href="/courses/a/room">목록으로 이동</a>'
+        ),
+    }
+    for route_pattern in responses:
+        page.route(route_pattern, lambda route: route.fulfill(
+            content_type="text/html; charset=utf-8",
+            body=responses["**" + urlsplit(route.request.url).path],
+        ))
+
+    lessons = navigator.prepare_lesson_list(course)
+    assert [(x.title, x.week, x.sequence, x.duration_seconds) for x in lessons] == [
+        (f"14-1 {title}", 14, 1, 2689)
+    ]
+    assert lessons[0].url == "https://fixture.test/courses/a/lesson/14"
+    page.goto("https://fixture.test/")
+
+    controller = _controller_without_worker()
+    player = MagicMock()
+    controller._video_player = lambda *_: player
+    controller._confirm_attendance = MagicMock(return_value=True)
+    controller._watch_course(navigator, browser, course)
+
+    assert page.url == "https://fixture.test/courses/a/room"
+    assert page.evaluate("sessionStorage.getItem('openedLesson')") == lessons[0].url
+    player.start.assert_called_once()
+
+
 @pytest.mark.parametrize("method", ["prepare_lesson_list", "open_lecture_room", "collect_lessons",
                                    "_wait_lesson_list", "go_to_lesson_list", "click_finish"])
 def test_blank_course_fails_before_browser_actions(method):
